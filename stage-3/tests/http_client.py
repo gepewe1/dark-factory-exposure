@@ -443,7 +443,7 @@ def make_fleet_clients(
     finally:
         admin.close()
 
-    all_clients: list[HttpClient] = []
+    all_clients: list[HttpClient] = [admin]
 
     def mk(tok: str | None) -> HttpClient:
         c = HttpClient(base_url, timeout=timeout, token=tok)

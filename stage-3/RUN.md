@@ -1,16 +1,16 @@
-# Exposure — Stage 2
+# Exposure — Stage 3
 
-Pure Python 3.12 standard-library HTTP service extending Stage 1 with multi-ecosystem packages (`plain`, `wren`, `heron`, `crane`), shared-slot freeze-aware planning, yanked releases (`POST /yanks`), deployment freezes (`POST /freezes`), Stage 1 state import (`POST /_test/import`), and a self-contained operations dashboard (`GET /dashboard`). Zero third-party dependencies and zero runtime outbound network access.
+Pure Python 3.12 standard-library HTTP service extending Stage 1 and Stage 2 with release dependency requirements (`requires` on `POST /releases`), top-level package reachability (`via` on exposures), dependency-aware cohort-bundle shared-slot planning obeying Stage 3 Rules 3 & 4, durable point-in-time historical reads (`as_of` on `GET /exposures`, `GET /summary`, and `GET /deployments/{deployment_id}`), and Stage 1 / Stage 2 / Stage 3 state import/export (`GET /_test/export`, `POST /_test/import`). Zero third-party dependencies and zero runtime outbound network access.
 
 ## Build and Run (Docker)
 
 Single command to build and start the service on port `8080` (override `PORT` as needed):
 
 ```bash
-docker build -t exposure-stage-2 . && docker run --rm -e PORT=8080 -p 8080:8080 exposure-stage-2
+docker build -t exposure-stage-3 . && docker run --rm -e PORT=8080 -p 8080:8080 exposure-stage-3
 ```
 
-State is stored durably under `DATA_DIR` (defaults to `/app/data` in the container, or `./data` when run directly) using SQLite `journal_mode=WAL` and `synchronous=FULL`, preserving all committed state across container restarts including abrupt `SIGKILL`.
+State is stored durably under `DATA_DIR` (defaults to `/app/data` in the container, or `./data` when run directly) using SQLite `journal_mode=WAL` and `synchronous=FULL`, preserving all committed state (including release requirements and full historical `as_of` state) across container restarts including abrupt `SIGKILL`.
 
 ## Run Locally (Python 3.12 stdlib)
 

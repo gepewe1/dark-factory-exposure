@@ -1,4 +1,4 @@
-"""HTTP server entrypoint for Exposure Stage 2 (pure Python 3.12 stdlib)."""
+"""HTTP server entrypoint for Exposure Stage 3 (pure Python 3.12 stdlib)."""
 from __future__ import annotations
 
 import json
@@ -188,7 +188,8 @@ class ExposureRequestHandler(BaseHTTPRequestHandler):
                     raise ApiError(405, "method_not_allowed", f"method {method} not allowed")
             elif raw_path == "/summary":
                 if method == "GET":
-                    status, resp = engine.handle_get_summary(auth)
+                    qparams = parse_qs(parsed.query, keep_blank_values=True) if parsed.query else {}
+                    status, resp = engine.handle_get_summary(auth, qparams)
                 else:
                     raise ApiError(405, "method_not_allowed", f"method {method} not allowed")
             else:
@@ -227,7 +228,8 @@ class ExposureRequestHandler(BaseHTTPRequestHandler):
                 elif len(parts) == 3 and parts[1] == "deployments" and parts[2]:
                     if method == "GET":
                         did = unquote(parts[2])
-                        status, resp = engine.handle_get_deployment(did, auth)
+                        qparams = parse_qs(parsed.query, keep_blank_values=True) if parsed.query else {}
+                        status, resp = engine.handle_get_deployment(did, auth, qparams)
                     else:
                         raise ApiError(405, "method_not_allowed", f"method {method} not allowed")
                 else:

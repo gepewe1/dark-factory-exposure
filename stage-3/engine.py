@@ -1,4 +1,4 @@
-"""Thread-safe domain engine for Exposure Stage 2."""
+"""Thread-safe domain engine for Exposure Stage 3."""
 from __future__ import annotations
 
 import bisect
@@ -9,14 +9,16 @@ from typing import Any
 from planner import build_plan
 from storage import Storage
 from validation import (
-    EXPORT_FORMAT_S2,
-    EXPORT_VERSION_S2,
+    EXPORT_FORMAT_S3,
+    EXPORT_VERSION_S3,
     ApiError,
     calc_fix_by,
     calc_weight,
     canonical_json,
+    compile_requires,
     parse_json_object,
     validate_advisory_body,
+    validate_as_of_only_query,
     validate_change_body,
     validate_exploited_body,
     validate_exposures_query,
@@ -38,18 +40,19 @@ def _dumps(obj: Any) -> str:
 
 
 class ExposureEngine:
-    """In-memory mirror + crash-safe SQLite backing for all Exposure Stage 1 + Stage 2 operations."""
+    """In-memory mirror + crash-safe SQLite backing for Exposure Stages 1, 2, and 3."""
 
     def __init__(self, data_dir: str):
         self._lock = threading.RLock()
         self._storage = Storage(data_dir)
         self.highest_day: int = 0
+        self.min_as_of_day: int = 0
         self.callers: dict[str, dict[str, Any]] = {}
         self.token_to_caller: dict[str, str] = {}
         self.used_tokens: set[str] = set()
         self.deployments: dict[str, dict[str, Any]] = {}
         self.sorted_dep_ids: list[str] = []
-        # (eco, pkg) -> {order_key: {"ecosystem", "package", "version", "day", "yanked_day"}}
+        # (eco, pkg) -> {order_key: {"ecosystem", "package", "version", "day", "yanked_day", "requires", "compiled_requires"}}
         self.releases_by_order: dict[tuple[str, str], dict[tuple[Any, ...], dict[str, Any]]] = {}
         # (eco, pkg) -> sorted list of (order_key, orig_version_str)
         self.releases_sorted: dict[tuple[str, str], list[tuple[tuple[Any, ...], str]]] = {}
@@ -59,6 +62,15 @@ class ExposureEngine:
         self.freezes: list[dict[str, Any]] = []
         self.freezes_by_dep: dict[str, list[tuple[int, int]]] = {}
         self.plans: dict[int, dict[str, Any]] = {}
+        # Historical state for exact as_of reads
+        self.settings_history_seq: list[dict[str, Any]] = []
+        self.settings_history: dict[str, list[dict[str, Any]]] = {}
+        self.settings_days: dict[str, list[int]] = {}
+        self.scan_history_seq: list[dict[str, Any]] = []
+        self.scan_history: dict[str, list[dict[str, Any]]] = {}
+        self.scan_days: dict[str, list[int]] = {}
+        self.exposure_intervals: list[dict[str, Any]] = []
+        self.exposure_intervals_by_dep: dict[str, dict[str, list[dict[str, Any]]]] = {}
         self.idempotency: dict[tuple[str, str], dict[str, Any]] = {}
         self._load_from_snapshot(self._storage.load_all())
 
@@ -68,6 +80,7 @@ class ExposureEngine:
 
     def _load_from_snapshot(self, snap: dict[str, Any]) -> None:
         self.highest_day = snap["highest_day"]
+        self.min_as_of_day = snap.get("min_as_of_day", 0)
         self.callers = {}
         self.token_to_caller = {}
         for c in snap["callers"]:
@@ -84,6 +97,11 @@ class ExposureEngine:
 
         self.deployments = {}
         self.open_by_dep = {}
+        self.settings_history = {}
+        self.settings_days = {}
+        self.scan_history = {}
+        self.scan_days = {}
+        self.exposure_intervals_by_dep = {}
         for d in snap["deployments"]:
             did = d["deployment_id"]
             pkg_map: dict[tuple[str, str], str] = {}
@@ -97,8 +115,14 @@ class ExposureEngine:
                 "windows_set": frozenset(d["windows"]),
                 "packages": pkg_map,
                 "last_scan_day": d["last_scan_day"],
+                "via_cache": None,
             }
             self.open_by_dep[did] = {}
+            self.settings_history[did] = []
+            self.settings_days[did] = []
+            self.scan_history[did] = []
+            self.scan_days[did] = []
+            self.exposure_intervals_by_dep[did] = {}
         self.sorted_dep_ids = sorted(self.deployments.keys())
 
         self.releases_by_order = {}
@@ -111,6 +135,16 @@ class ExposureEngine:
                 r["day"],
                 r["yanked_day"],
             )
+            reqs = [
+                {
+                    "package": req["package"],
+                    "range": {
+                        "introduced": req["range"]["introduced"],
+                        "fixed": req["range"]["fixed"],
+                    },
+                }
+                for req in r.get("requires", ())
+            ]
             pk = (eco, pkg)
             ok = version_order(eco, ver)
             self.releases_by_order.setdefault(pk, {})[ok] = {
@@ -119,6 +153,8 @@ class ExposureEngine:
                 "version": ver,
                 "day": day,
                 "yanked_day": yday,
+                "requires": reqs,
+                "compiled_requires": compile_requires(eco, reqs),
             }
             self.releases_sorted.setdefault(pk, []).append((ok, ver))
         for rel_list in self.releases_sorted.values():
@@ -174,6 +210,53 @@ class ExposureEngine:
                 "slots": p["slots"],
                 "upgrades": [dict(u) for u in p["upgrades"]],
             }
+
+        self.settings_history_seq = []
+        for s in snap.get("settings_history", ()):
+            rec = {
+                "deployment_id": s["deployment_id"],
+                "day": s["day"],
+                "criticality": s["criticality"],
+                "windows": list(s["windows"]),
+            }
+            self.settings_history_seq.append(rec)
+            self.settings_history.setdefault(rec["deployment_id"], []).append(rec)
+        for did, sh_list in self.settings_history.items():
+            sh_list.sort(key=lambda item: item["day"])
+            self.settings_days[did] = [item["day"] for item in sh_list]
+
+        self.scan_history_seq = []
+        for sc in snap.get("scan_history", ()):
+            pkgs_copy = [dict(p) for p in sc["packages"]]
+            pkg_map = {(p["ecosystem"], p["package"]): p["version"] for p in pkgs_copy}
+            rec = {
+                "deployment_id": sc["deployment_id"],
+                "recorded_day": sc["recorded_day"],
+                "last_scan_day": sc["last_scan_day"],
+                "packages": pkgs_copy,
+                "pkg_map": pkg_map,
+            }
+            self.scan_history_seq.append(rec)
+            self.scan_history.setdefault(rec["deployment_id"], []).append(rec)
+        for did, sc_list in self.scan_history.items():
+            sc_list.sort(key=lambda item: item["recorded_day"])
+            self.scan_days[did] = [item["recorded_day"] for item in sc_list]
+
+        self.exposure_intervals = []
+        for iv in snap.get("exposure_intervals", ()):
+            rec = {
+                "deployment_id": iv["deployment_id"],
+                "advisory_id": iv["advisory_id"],
+                "ecosystem": iv["ecosystem"],
+                "package": iv["package"],
+                "opened_day": iv["opened_day"],
+                "fix_by": iv["fix_by"],
+                "closed_day": iv["closed_day"],
+            }
+            self.exposure_intervals.append(rec)
+            self.exposure_intervals_by_dep.setdefault(rec["deployment_id"], {}).setdefault(
+                rec["advisory_id"], []
+            ).append(rec)
 
         self.idempotency = {}
         for rec in snap["idempotency"]:
@@ -281,6 +364,72 @@ class ExposureEngine:
             "exploited_day": adv["exploited_day"],
         }
 
+    def _compute_via(self, pkg_map: dict[tuple[str, str], str]) -> dict[tuple[str, str], list[str]]:
+        """Compute sorted unique top-level package names reaching each running package."""
+        if not pkg_map:
+            return {}
+        edges: dict[tuple[str, str], list[tuple[str, str]]] = {}
+        required: set[tuple[str, str]] = set()
+        for pk, ver in pkg_map.items():
+            eco = pk[0]
+            rel = self.releases_by_order.get(pk, {}).get(version_order(eco, ver))
+            if rel is None or not rel["requires"]:
+                edges[pk] = []
+                continue
+            dep_edges: list[tuple[str, str]] = []
+            for req in rel["requires"]:
+                dep_pk = (eco, req["package"])
+                if dep_pk in pkg_map:
+                    dep_edges.append(dep_pk)
+                    required.add(dep_pk)
+            edges[pk] = dep_edges
+
+        via_sets: dict[tuple[str, str], set[str]] = {pk: set() for pk in pkg_map}
+        for top in sorted(pkg_map.keys() - required):
+            top_name = top[1]
+            seen: set[tuple[str, str]] = set()
+            stack = [top]
+            while stack:
+                cur = stack.pop()
+                if cur not in seen:
+                    seen.add(cur)
+                    via_sets[cur].add(top_name)
+                    stack.extend(edges[cur])
+        return {pk: sorted(names) for pk, names in via_sets.items()}
+
+    def _get_live_via(self, dep: dict[str, Any]) -> dict[tuple[str, str], list[str]]:
+        cached = dep["via_cache"]
+        if cached is None:
+            cached = self._compute_via(dep["packages"])
+            dep["via_cache"] = cached
+        return cached
+
+    def _settings_at(self, deployment_id: str, as_of: int) -> tuple[int, list[int]]:
+        days = self.settings_days.get(deployment_id)
+        if days:
+            idx = bisect.bisect_right(days, as_of) - 1
+            if idx >= 0:
+                rec = self.settings_history[deployment_id][idx]
+                return rec["criticality"], rec["windows"]
+        dep = self.deployments[deployment_id]
+        return dep["criticality"], dep["windows"]
+
+    def _scan_at(self, deployment_id: str, as_of: int) -> dict[str, Any] | None:
+        days = self.scan_days.get(deployment_id)
+        if not days:
+            return None
+        idx = bisect.bisect_right(days, as_of) - 1
+        if idx < 0:
+            return None
+        return self.scan_history[deployment_id][idx]
+
+    @staticmethod
+    def _active_interval_at(iv_list: list[dict[str, Any]], as_of: int) -> dict[str, Any] | None:
+        for iv in iv_list:
+            if iv["opened_day"] <= as_of and (iv["closed_day"] is None or iv["closed_day"] > as_of):
+                return iv
+        return None
+
     # --- Public endpoint handlers ------------------------------------------------------
 
     def handle_health(self) -> tuple[int, str]:
@@ -315,8 +464,19 @@ class ExposureEngine:
             for d in parsed["deployments"]
         ]
 
+        settings_history = [
+            {
+                "deployment_id": d["deployment_id"],
+                "day": 0,
+                "criticality": d["criticality"],
+                "windows": list(d["windows"]),
+            }
+            for d in deployments
+        ]
+
         snapshot = {
             "highest_day": 0,
+            "min_as_of_day": 0,
             "callers": callers,
             "used_tokens": sorted(used_tokens),
             "deployments": deployments,
@@ -325,6 +485,9 @@ class ExposureEngine:
             "exposures": [],
             "freezes": [],
             "plans": [],
+            "settings_history": settings_history,
+            "scan_history": [],
+            "exposure_intervals": [],
             "idempotency": [],
         }
 
@@ -346,12 +509,23 @@ class ExposureEngine:
                         "version": r["version"],
                         "day": r["day"],
                         "yanked_day": r["yanked_day"],
+                        "requires": [
+                            {
+                                "package": req["package"],
+                                "range": {
+                                    "introduced": req["range"]["introduced"],
+                                    "fixed": req["range"]["fixed"],
+                                },
+                            }
+                            for req in r["requires"]
+                        ],
                     })
 
             doc = {
-                "format": EXPORT_FORMAT_S2,
-                "version": EXPORT_VERSION_S2,
+                "format": EXPORT_FORMAT_S3,
+                "version": EXPORT_VERSION_S3,
                 "highest_day": self.highest_day,
+                "min_as_of_day": self.min_as_of_day,
                 "callers": [
                     {
                         "caller_id": c["caller_id"],
@@ -401,6 +575,36 @@ class ExposureEngine:
                         "upgrades": [dict(u) for u in p["upgrades"]],
                     }
                     for _, p in sorted(self.plans.items())
+                ],
+                "settings_history": [
+                    {
+                        "deployment_id": s["deployment_id"],
+                        "day": s["day"],
+                        "criticality": s["criticality"],
+                        "windows": list(s["windows"]),
+                    }
+                    for s in self.settings_history_seq
+                ],
+                "scan_history": [
+                    {
+                        "deployment_id": sc["deployment_id"],
+                        "recorded_day": sc["recorded_day"],
+                        "last_scan_day": sc["last_scan_day"],
+                        "packages": [dict(p) for p in sc["packages"]],
+                    }
+                    for sc in self.scan_history_seq
+                ],
+                "exposure_intervals": [
+                    {
+                        "deployment_id": iv["deployment_id"],
+                        "advisory_id": iv["advisory_id"],
+                        "ecosystem": iv["ecosystem"],
+                        "package": iv["package"],
+                        "opened_day": iv["opened_day"],
+                        "fix_by": iv["fix_by"],
+                        "closed_day": iv["closed_day"],
+                    }
+                    for iv in self.exposure_intervals
                 ],
                 "idempotency": [
                     {
@@ -515,7 +719,7 @@ class ExposureEngine:
                     ApiError(409, "stale_time", f"day {day} is lower than highest accepted day {self.highest_day}"),
                 )
 
-            eco, pkg, ver = body["ecosystem"], body["package"], body["version"]
+            eco, pkg, ver, reqs = body["ecosystem"], body["package"], body["version"], body["requires"]
             pk = (eco, pkg)
             ok = version_order(eco, ver)
             if ok in self.releases_by_order.get(pk, ()):
@@ -526,11 +730,17 @@ class ExposureEngine:
 
             new_highest = max(self.highest_day, day)
             resp_json = _dumps({
-                "release": {"ecosystem": eco, "package": pkg, "version": ver, "day": day}
+                "release": {
+                    "ecosystem": eco,
+                    "package": pkg,
+                    "version": ver,
+                    "day": day,
+                    "requires": reqs,
+                }
             })
 
             self._storage.commit_release(
-                eco, pkg, ver, day, new_highest,
+                eco, pkg, ver, day, reqs, new_highest,
                 (caller["caller_id"], idem_key, path, body_canon, 201, resp_json),
             )
 
@@ -540,6 +750,8 @@ class ExposureEngine:
                 "version": ver,
                 "day": day,
                 "yanked_day": None,
+                "requires": reqs,
+                "compiled_requires": compile_requires(eco, reqs),
             }
             rel_list = self.releases_sorted.setdefault(pk, [])
             bisect.insort(rel_list, (ok, ver))
@@ -743,6 +955,17 @@ class ExposureEngine:
                     "opened_day": opened_d,
                     "fix_by": due,
                 }
+                iv_rec = {
+                    "deployment_id": did,
+                    "advisory_id": aid,
+                    "ecosystem": eco,
+                    "package": pkg,
+                    "opened_day": opened_d,
+                    "fix_by": due,
+                    "closed_day": None,
+                }
+                self.exposure_intervals.append(iv_rec)
+                self.exposure_intervals_by_dep[did].setdefault(aid, []).append(iv_rec)
             self.highest_day = new_highest
             self.idempotency[(caller["caller_id"], idem_key)] = {
                 "path": path,
@@ -853,7 +1076,7 @@ class ExposureEngine:
                     )
                 new_packages[pk] = ver
 
-            # Reconcile exposures for deployment_id (using scan's version spelling!)
+            # Reconcile exposures for deployment_id (using scan's version spelling)
             holding: dict[str, tuple[str, str, str]] = {}
             for pk, ver in new_packages.items():
                 eco, pkg = pk
@@ -902,8 +1125,27 @@ class ExposureEngine:
 
             dep["packages"] = new_packages
             dep["last_scan_day"] = day
+            dep["via_cache"] = None
+            scan_rec = {
+                "deployment_id": deployment_id,
+                "recorded_day": day,
+                "last_scan_day": day,
+                "packages": formatted_pkgs,
+                "pkg_map": new_packages,
+            }
+            self.scan_history_seq.append(scan_rec)
+            self.scan_history[deployment_id].append(scan_rec)
+            self.scan_days[deployment_id].append(day)
+
+            dep_ivs = self.exposure_intervals_by_dep[deployment_id]
             for aid in closed_aids:
                 del current_open[aid]
+                iv_list = dep_ivs.get(aid)
+                if iv_list:
+                    for iv in reversed(iv_list):
+                        if iv["closed_day"] is None:
+                            iv["closed_day"] = day
+                            break
             for ver, _, aid in updated_versions:
                 current_open[aid]["version"] = ver
             for _, aid, eco, pkg, ver, opened_d, due in opened_rows:
@@ -916,6 +1158,17 @@ class ExposureEngine:
                     "opened_day": opened_d,
                     "fix_by": due,
                 }
+                iv_rec = {
+                    "deployment_id": deployment_id,
+                    "advisory_id": aid,
+                    "ecosystem": eco,
+                    "package": pkg,
+                    "opened_day": opened_d,
+                    "fix_by": due,
+                    "closed_day": None,
+                }
+                self.exposure_intervals.append(iv_rec)
+                dep_ivs.setdefault(aid, []).append(iv_rec)
             self.highest_day = new_highest
             self.idempotency[(caller["caller_id"], idem_key)] = {
                 "path": path,
@@ -925,12 +1178,35 @@ class ExposureEngine:
             }
             return (200, resp_json)
 
-    def handle_get_deployment(self, deployment_id: str, auth_header: str | None) -> tuple[int, str]:
+    def handle_get_deployment(
+        self,
+        deployment_id: str,
+        auth_header: str | None,
+        query_params: dict[str, list[str]],
+    ) -> tuple[int, str]:
         with self._lock:
             caller = self._authenticate(auth_header)
             self._require_role(caller, ("team", "ops"))
             dep = self._require_deployment(deployment_id, caller)
-            return (200, _dumps({"deployment": self._format_deployment(dep)}))
+            as_of = validate_as_of_only_query(query_params, self.min_as_of_day, self.highest_day)
+            if as_of is None:
+                return (200, _dumps({"deployment": self._format_deployment(dep)}))
+
+            crit, wins = self._settings_at(deployment_id, as_of)
+            scan_rec = self._scan_at(deployment_id, as_of)
+            return (
+                200,
+                _dumps({
+                    "deployment": {
+                        "deployment_id": dep["deployment_id"],
+                        "team_id": dep["team_id"],
+                        "criticality": crit,
+                        "windows": list(wins),
+                        "packages": [dict(p) for p in scan_rec["packages"]] if scan_rec is not None else [],
+                        "last_scan_day": scan_rec["last_scan_day"] if scan_rec is not None else None,
+                    }
+                }),
+            )
 
     def handle_post_change(
         self,
@@ -978,6 +1254,7 @@ class ExposureEngine:
                 deployment_id,
                 new_crit,
                 new_windows,
+                day,
                 new_highest,
                 (caller["caller_id"], idem_key, path, body_canon, 200, resp_json),
             )
@@ -985,6 +1262,15 @@ class ExposureEngine:
             dep["criticality"] = new_crit
             dep["windows"] = new_windows
             dep["windows_set"] = frozenset(new_windows)
+            sh_rec = {
+                "deployment_id": deployment_id,
+                "day": day,
+                "criticality": new_crit,
+                "windows": list(new_windows),
+            }
+            self.settings_history_seq.append(sh_rec)
+            self.settings_history[deployment_id].append(sh_rec)
+            self.settings_days[deployment_id].append(day)
             self.highest_day = new_highest
             self.idempotency[(caller["caller_id"], idem_key)] = {
                 "path": path,
@@ -1000,7 +1286,9 @@ class ExposureEngine:
         with self._lock:
             caller = self._authenticate(auth_header)
             self._require_role(caller, ("team", "ops"))
-            filter_dep_id, filter_eco, limit, after = validate_exposures_query(query_params)
+            filter_dep_id, filter_eco, limit, after, as_of = validate_exposures_query(
+                query_params, self.min_as_of_day, self.highest_day
+            )
 
             if filter_dep_id is not None:
                 self._require_deployment(filter_dep_id, caller)
@@ -1011,39 +1299,86 @@ class ExposureEngine:
             else:
                 dep_ids = self.sorted_dep_ids
 
-            highest = self.highest_day
             rows: list[dict[str, Any]] = []
             has_more = False
 
-            for did in dep_ids:
-                if after is not None and did < after[0]:
-                    continue
-                dep_open = self.open_by_dep.get(did)
-                if not dep_open:
-                    continue
-                for aid in sorted(dep_open.keys()):
-                    if after is not None and did == after[0] and aid <= after[1]:
+            if as_of is None:
+                highest = self.highest_day
+                for did in dep_ids:
+                    if after is not None and did < after[0]:
                         continue
-                    e = dep_open[aid]
-                    if filter_eco is not None and e["ecosystem"] != filter_eco:
+                    dep_open = self.open_by_dep.get(did)
+                    if not dep_open:
                         continue
-                    if len(rows) >= limit:
-                        has_more = True
+                    via_map: dict[tuple[str, str], list[str]] | None = None
+                    for aid in sorted(dep_open.keys()):
+                        if after is not None and did == after[0] and aid <= after[1]:
+                            continue
+                        e = dep_open[aid]
+                        if filter_eco is not None and e["ecosystem"] != filter_eco:
+                            continue
+                        if len(rows) >= limit:
+                            has_more = True
+                            break
+                        if via_map is None:
+                            via_map = self._get_live_via(self.deployments[did])
+                        adv = self.advisories[aid]
+                        pk = (e["ecosystem"], e["package"])
+                        rows.append({
+                            "deployment_id": did,
+                            "advisory_id": aid,
+                            "ecosystem": e["ecosystem"],
+                            "package": e["package"],
+                            "version": e["version"],
+                            "via": via_map.get(pk, []),
+                            "opened_day": e["opened_day"],
+                            "fix_by": e["fix_by"],
+                            "exploited": adv["exploited_day"] is not None,
+                            "overdue": highest > e["fix_by"],
+                        })
+                    if has_more:
                         break
-                    adv = self.advisories[aid]
-                    rows.append({
-                        "deployment_id": did,
-                        "advisory_id": aid,
-                        "ecosystem": e["ecosystem"],
-                        "package": e["package"],
-                        "version": e["version"],
-                        "opened_day": e["opened_day"],
-                        "fix_by": e["fix_by"],
-                        "exploited": adv["exploited_day"] is not None,
-                        "overdue": highest > e["fix_by"],
-                    })
-                if has_more:
-                    break
+            else:
+                for did in dep_ids:
+                    if after is not None and did < after[0]:
+                        continue
+                    scan_rec = self._scan_at(did, as_of)
+                    if scan_rec is None:
+                        continue
+                    dep_ivs = self.exposure_intervals_by_dep.get(did)
+                    if not dep_ivs:
+                        continue
+                    via_map = None
+                    pkg_map = scan_rec["pkg_map"]
+                    for aid in sorted(dep_ivs.keys()):
+                        if after is not None and did == after[0] and aid <= after[1]:
+                            continue
+                        iv = self._active_interval_at(dep_ivs[aid], as_of)
+                        if iv is None:
+                            continue
+                        if filter_eco is not None and iv["ecosystem"] != filter_eco:
+                            continue
+                        if len(rows) >= limit:
+                            has_more = True
+                            break
+                        if via_map is None:
+                            via_map = self._compute_via(pkg_map)
+                        adv = self.advisories[aid]
+                        pk = (iv["ecosystem"], iv["package"])
+                        rows.append({
+                            "deployment_id": did,
+                            "advisory_id": aid,
+                            "ecosystem": iv["ecosystem"],
+                            "package": iv["package"],
+                            "version": pkg_map[pk],
+                            "via": via_map.get(pk, []),
+                            "opened_day": iv["opened_day"],
+                            "fix_by": iv["fix_by"],
+                            "exploited": adv["exploited_day"] is not None and adv["exploited_day"] <= as_of,
+                            "overdue": as_of > iv["fix_by"],
+                        })
+                    if has_more:
+                        break
 
             return (200, _dumps({"exposures": rows, "has_more": has_more}))
 
@@ -1111,32 +1446,57 @@ class ExposureEngine:
             }
             return (201, resp_json)
 
-    def handle_get_summary(self, auth_header: str | None) -> tuple[int, str]:
+    def handle_get_summary(
+        self, auth_header: str | None, query_params: dict[str, list[str]]
+    ) -> tuple[int, str]:
         with self._lock:
             caller = self._authenticate(auth_header)
             self._require_role(caller, ("ops",))
+            as_of = validate_as_of_only_query(query_params, self.min_as_of_day, self.highest_day)
 
-            d = self.highest_day
             open_count = 0
             overdue_count = 0
             exploited_count = 0
             total_risk = 0
 
-            for did, dep_open in self.open_by_dep.items():
-                if not dep_open:
-                    continue
-                crit = self.deployments[did]["criticality"]
-                for aid, exp in dep_open.items():
-                    adv = self.advisories[aid]
-                    open_count += 1
-                    is_overdue = d > exp["fix_by"]
-                    is_exploited_flag = adv["exploited_day"] is not None
-                    is_exploited_on_day = is_exploited_flag and adv["exploited_day"] <= d
-                    if is_overdue:
-                        overdue_count += 1
-                    if is_exploited_flag:
-                        exploited_count += 1
-                    total_risk += calc_weight(crit, adv["severity"], is_exploited_on_day, is_overdue)
+            if as_of is None:
+                d = self.highest_day
+                for did, dep_open in self.open_by_dep.items():
+                    if not dep_open:
+                        continue
+                    crit = self.deployments[did]["criticality"]
+                    for aid, exp in dep_open.items():
+                        adv = self.advisories[aid]
+                        open_count += 1
+                        is_overdue = d > exp["fix_by"]
+                        is_exploited_flag = adv["exploited_day"] is not None
+                        is_exploited_on_day = is_exploited_flag and adv["exploited_day"] <= d
+                        if is_overdue:
+                            overdue_count += 1
+                        if is_exploited_flag:
+                            exploited_count += 1
+                        total_risk += calc_weight(crit, adv["severity"], is_exploited_on_day, is_overdue)
+            else:
+                d = as_of
+                for did, dep_ivs in self.exposure_intervals_by_dep.items():
+                    if not dep_ivs:
+                        continue
+                    crit: int | None = None
+                    for aid, iv_list in dep_ivs.items():
+                        iv = self._active_interval_at(iv_list, d)
+                        if iv is None:
+                            continue
+                        if crit is None:
+                            crit, _ = self._settings_at(did, d)
+                        adv = self.advisories[aid]
+                        open_count += 1
+                        is_overdue = d > iv["fix_by"]
+                        is_exploited = adv["exploited_day"] is not None and adv["exploited_day"] <= d
+                        if is_overdue:
+                            overdue_count += 1
+                        if is_exploited:
+                            exploited_count += 1
+                        total_risk += calc_weight(crit, adv["severity"], is_exploited, is_overdue)
 
             return (
                 200,

@@ -479,7 +479,7 @@ def validate_plan_body(body: dict[str, Any]) -> dict[str, Any]:
 
 
 def validate_as_of_param(raw_val: str, min_as_of_day: int, highest_day: int) -> int:
-    if not INT_STR_RE.fullmatch(raw_val):
+    if not INT_STR_RE.fullmatch(raw_val) or raw_val.startswith("-"):
         raise validation_error("as_of must be an integer")
     val = int(raw_val)
     if val < min_as_of_day or val > highest_day:

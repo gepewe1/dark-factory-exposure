@@ -1,4 +1,4 @@
-"""Self-contained Operations Dashboard HTML for Exposure Stage 2 (GET /dashboard)."""
+"""Self-contained Operations Dashboard HTML for Exposure Stage 3 (GET /dashboard)."""
 from __future__ import annotations
 
 DASHBOARD_HTML = """<!DOCTYPE html>

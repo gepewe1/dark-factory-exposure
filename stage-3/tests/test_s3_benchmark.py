@@ -18,9 +18,12 @@ class ReferenceStage3PolicyService:
 
     def __init__(self, sim3):
         self.sim3 = sim3
+        self._order_cache: dict[tuple[str, str], tuple] = {}
+        self._shown_cache: dict[int, list[dict[str, Any]]] = {}
         self.deployments: dict[str, dict[str, Any]] = {}
         self.settings_hist: dict[str, list[tuple[int, int, list[int]]]] = {}
         self.running: dict[str, dict[tuple[str, str], str]] = {}
+        self.running_ords: dict[str, dict[tuple[str, str], tuple]] = {}
         self.scan_hist: dict[str, list[tuple[int, dict[tuple[str, str], str]]]] = {}
         self.last_scan_day: dict[str, int | None] = {}
         # (eco, pkg) -> sorted list of (order_key, original_version_str)
@@ -42,6 +45,14 @@ class ReferenceStage3PolicyService:
     def close(self) -> None:
         pass
 
+    def _ord(self, eco: str, ver: str) -> tuple:
+        k = (eco, ver)
+        res = self._order_cache.get(k)
+        if res is None:
+            res = self.sim3.order(eco, ver)
+            self._order_cache[k] = res
+        return res
+
     def reset(self, body: dict[str, Any]) -> None:
         self.deployments = {
             d["deployment_id"]: {**d, "windows": list(d["windows"])}
@@ -52,6 +63,7 @@ class ReferenceStage3PolicyService:
             for d, row in self.deployments.items()
         }
         self.running = {d: {} for d in self.deployments}
+        self.running_ords = {d: {} for d in self.deployments}
         self.scan_hist = {d: [] for d in self.deployments}
         self.last_scan_day = dict.fromkeys(self.deployments)
         self.releases = {}
@@ -65,6 +77,7 @@ class ReferenceStage3PolicyService:
         self.open = {d: {} for d in self.deployments}
         self.exp_intervals = {d: [] for d in self.deployments}
         self.accepted_day = 0
+        self._shown_cache.clear()
 
     @staticmethod
     def _in_parsed(
@@ -84,7 +97,7 @@ class ReferenceStage3PolicyService:
         return (lo is None or ver_ord >= lo) and (hi is None or ver_ord < hi)
 
     def _reqs_of(self, eco: str, pkg: str, ver: str) -> list[tuple[tuple[str, str], tuple[tuple | None, tuple | None]]]:
-        return self.release_reqs.get((eco, pkg, self.sim3.order(eco, ver)), [])
+        return self.release_reqs.get((eco, pkg, self._ord(eco, ver)), [])
 
     def _compute_via(self, pkgs: dict[tuple[str, str], str]) -> dict[tuple[str, str], list[str]]:
         edges: dict[tuple[str, str], list[tuple[str, str]]] = {}
@@ -108,9 +121,10 @@ class ReferenceStage3PolicyService:
 
     def _recompute_deployment(self, dep_id: str, day: int) -> None:
         pkgs = self.running[dep_id]
+        ords = self.running_ords[dep_id]
         holding: dict[str, tuple[str, str, str]] = {}
         for (eco, pkg), ver in pkgs.items():
-            ver_ord = self.sim3.order(eco, ver)
+            ver_ord = ords[(eco, pkg)]
             for adv_id in self.by_pkg.get((eco, pkg), ()):
                 if self._in_parsed(ver_ord, self.advisory_ranges[adv_id]):
                     holding[adv_id] = (eco, pkg, ver)
@@ -157,6 +171,9 @@ class ReferenceStage3PolicyService:
         return crit, wins
 
     def _shown_at(self, as_of: int) -> list[dict[str, Any]]:
+        cached = self._shown_cache.get(as_of)
+        if cached is not None:
+            return cached
         rows = []
         for dep_id in sorted(self.deployments):
             intervals = [
@@ -186,6 +203,7 @@ class ReferenceStage3PolicyService:
                         "overdue": as_of > due,
                     }
                 )
+        self._shown_cache[as_of] = rows
         return rows
 
     def _is_frozen(self, dep_id: str, day: int) -> bool:
@@ -197,21 +215,23 @@ class ReferenceStage3PolicyService:
         dep_upgrades: dict[tuple[str, str], tuple[tuple, str]],
     ) -> tuple[tuple[str, str], tuple[str, str], tuple[tuple | None, tuple | None]] | None:
         """Return first broken (holder_key, dep_key, wanted_range) on `dep_id` involving any moved pkg, or None."""
-        base_pkgs = self.running[dep_id]
-        eff_ord: dict[tuple[str, str], tuple] = {}
-        for k, v in base_pkgs.items():
-            if k in dep_upgrades:
-                eff_ord[k] = dep_upgrades[k][0]
-            else:
-                eff_ord[k] = self.sim3.order(k[0], v)
-        moved = set(dep_upgrades)
+        eff_ord = dict(self.running_ords[dep_id])
+        for k, (v_ord, _) in dep_upgrades.items():
+            eff_ord[k] = v_ord
+        release_reqs = self.release_reqs
         for holder_key, h_ord in eff_ord.items():
-            reqs = self.release_reqs.get((holder_key[0], holder_key[1], h_ord), ())
+            reqs = release_reqs.get((holder_key[0], holder_key[1], h_ord))
+            if not reqs:
+                continue
+            holder_moved = holder_key in dep_upgrades
             for dep_key, wanted_rng in reqs:
-                if (holder_key in moved or dep_key in moved) and not self._holds_single(
-                    eff_ord.get(dep_key), wanted_rng
-                ):
-                    return holder_key, dep_key, wanted_rng
+                if holder_moved or dep_key in dep_upgrades:
+                    dep_ord = eff_ord.get(dep_key)
+                    if dep_ord is None:
+                        return holder_key, dep_key, wanted_rng
+                    lo, hi = wanted_rng
+                    if (lo is not None and dep_ord < lo) or (hi is not None and dep_ord >= hi):
+                        return holder_key, dep_key, wanted_rng
         return None
 
     def _extra_slots(
@@ -242,7 +262,7 @@ class ReferenceStage3PolicyService:
     ) -> dict[tuple[str, str], tuple[tuple, str]] | None:
         """Exact BFS by number of upgrades in the bundle (returns a valid bundle with fewest upgrades)."""
         base_pkgs = self.running[dep_id]
-        base_ords = {k: self.sim3.order(k[0], v) for k, v in base_pkgs.items()}
+        base_ords = self.running_ords[dep_id]
 
         def newer_non_yanked(key: tuple[str, str]) -> list[tuple[tuple, str]]:
             if key not in base_pkgs or key in dep_existing:
@@ -303,7 +323,7 @@ class ReferenceStage3PolicyService:
             crit = dep["criticality"]
             for adv_id, exp in held.items():
                 key = (exp["ecosystem"], exp["package"])
-                cur_ord = self.sim3.order(key[0], exp["version"])
+                cur_ord = self._ord(key[0], exp["version"])
                 yanked = self.yanked_orders.get(key, ())
                 adv = self.advisories[adv_id]
                 parsed_ranges = self.advisory_ranges[adv_id]
@@ -454,6 +474,7 @@ class ReferenceStage3PolicyService:
 
     def post(self, path: str, token: str, body: dict[str, Any], key: str) -> tuple[int, dict[str, Any]]:
         del token, key
+        self._shown_cache.clear()
         day = body["day"]
         self.accepted_day = max(self.accepted_day, day)
 
@@ -461,7 +482,7 @@ class ReferenceStage3PolicyService:
             eco = body.get("ecosystem", "plain")
             pkg, ver = body["package"], body["version"]
             reqs_in = body.get("requires", [])
-            ord_k = self.sim3.order(eco, ver)
+            ord_k = self._ord(eco, ver)
             omap = self.release_orders.setdefault((eco, pkg), {})
             if ord_k not in omap:
                 omap[ord_k] = ver
@@ -472,8 +493,8 @@ class ReferenceStage3PolicyService:
                     (
                         (eco, r["package"]),
                         (
-                            None if r["range"]["introduced"] is None else self.sim3.order(eco, r["range"]["introduced"]),
-                            None if r["range"]["fixed"] is None else self.sim3.order(eco, r["range"]["fixed"]),
+                            None if r["range"]["introduced"] is None else self._ord(eco, r["range"]["introduced"]),
+                            None if r["range"]["fixed"] is None else self._ord(eco, r["range"]["fixed"]),
                         ),
                     )
                     for r in reqs_in
@@ -492,7 +513,7 @@ class ReferenceStage3PolicyService:
         if path == "/yanks":
             eco = body.get("ecosystem", "plain")
             pkg, ver = body["package"], body["version"]
-            ord_k = self.sim3.order(eco, ver)
+            ord_k = self._ord(eco, ver)
             orig_ver = self.release_orders[(eco, pkg)][ord_k]
             self.yanked_orders.setdefault((eco, pkg), set()).add(ord_k)
             return 200, {"yank": {"ecosystem": eco, "package": pkg, "version": orig_ver, "day": day}}
@@ -526,8 +547,8 @@ class ReferenceStage3PolicyService:
             self.advisories[adv_id] = adv
             parsed_ranges = [
                 (
-                    None if r["introduced"] is None else self.sim3.order(eco, r["introduced"]),
-                    None if r["fixed"] is None else self.sim3.order(eco, r["fixed"]),
+                    None if r["introduced"] is None else self._ord(eco, r["introduced"]),
+                    None if r["fixed"] is None else self._ord(eco, r["fixed"]),
                 )
                 for r in body["ranges"]
             ]
@@ -536,7 +557,7 @@ class ReferenceStage3PolicyService:
             due = self.sim3.fix_by(day, body["severity"])
             for dep_id, pkgs in self.running.items():
                 ver = pkgs.get((eco, pkg))
-                if ver is not None and self._in_parsed(self.sim3.order(eco, ver), parsed_ranges):
+                if ver is not None and self._in_parsed(self.running_ords[dep_id][(eco, pkg)], parsed_ranges):
                     interval = [adv_id, eco, pkg, day, due, None]
                     self.exp_intervals[dep_id].append(interval)
                     self.open[dep_id][adv_id] = {
@@ -561,6 +582,7 @@ class ReferenceStage3PolicyService:
                 for row in body["packages"]
             }
             self.running[dep_id] = pkgs
+            self.running_ords[dep_id] = {k: self._ord(k[0], v) for k, v in pkgs.items()}
             self.last_scan_day[dep_id] = day
             self.scan_hist[dep_id].append((day, dict(pkgs)))
             self._recompute_deployment(dep_id, day)

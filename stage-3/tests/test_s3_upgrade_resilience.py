@@ -213,6 +213,15 @@ def test_s3_upgrade_01_live_stage2_to_stage3(
             # Historical read at imported_day STILL works and STILL rejects imported_day - 1
             assert assert_status(ops.get("/summary", params={"as_of": imported_day}), 200).json() == s2_summary
             assert_error(ops.get("/summary", params={"as_of": imported_day - 1}), 422, "validation_failed")
+            # Stage 3 export -> reset -> re-import preserves non-zero min_as_of_day == imported_day
+            s3_admin2 = HttpClient(base_url, timeout=10.0)
+            try:
+                s3_doc = assert_status(s3_admin2.get("/_test/export", timeout=10.0), 200).json()
+                assert_status(s3_admin2.post("/_test/import", json=s3_doc, timeout=10.0), 204)
+            finally:
+                s3_admin2.close()
+            assert assert_status(ops.get("/summary", params={"as_of": imported_day}), 200).json() == s2_summary
+            assert_error(ops.get("/summary", params={"as_of": imported_day - 1}), 422, "validation_failed")
             record_client_latency(latency_tracker, [ops, feed, scanner])
         finally:
             ops.close()
@@ -233,20 +242,25 @@ def test_s3_upgrade_01_live_stage2_to_stage3(
 def test_s3_resilience_01_50_concurrent_in_flight(
     base_url: str, latency_tracker: dict[str, Any]
 ) -> None:
-    """50 simultaneous in-flight Stage 3 requests (requires releases, identical-key retries, scans, as_of reads)."""
+    """50 simultaneous in-flight Stage 3 requests (requires releases, scans, plans, and as_of reads)."""
     _, _, _, _, fx = load_challenge_modules()
     fleet_body = fx.fleet(deployments=20, teams=4)
     callers, all_clients = make_fleet_clients(base_url, fleet_body)
     try:
-        # Day 0 baseline with requires & exposure so as_of=0 has live history
-        assert_status(
-            _post(
-                callers["feed"],
-                "/releases",
-                {"ecosystem": "wren", "package": "base-lib", "version": "1.0.0", "day": 0},
-            ),
-            201,
-        )
+        # Day 0 baseline:
+        # - base-lib released at 1.0.0, 1.5.0, 2.0.0
+        # - base-app 1.0.0 requires base-lib in [1.0.0, 2.0.0) (so 1.5.0 is valid, 2.0.0 is forbidden!)
+        # - ADV-C0 affects base-lib [1.0.0, 1.5.0)
+        # - d3 (windows=0..6, so always windowed on day 1) scanned on day 0 so as_of=0 and day-1 plans are deterministic
+        for ver in ("1.0.0", "1.5.0", "2.0.0"):
+            assert_status(
+                _post(
+                    callers["feed"],
+                    "/releases",
+                    {"ecosystem": "wren", "package": "base-lib", "version": ver, "day": 0},
+                ),
+                201,
+            )
         assert_status(
             _post(
                 callers["feed"],
@@ -256,7 +270,7 @@ def test_s3_resilience_01_50_concurrent_in_flight(
                     "package": "base-app",
                     "version": "1.0.0",
                     "day": 0,
-                    "requires": [{"package": "base-lib", "range": {"introduced": "1.0.0", "fixed": None}}],
+                    "requires": [{"package": "base-lib", "range": {"introduced": "1.0.0", "fixed": "2.0.0"}}],
                 },
             ),
             201,
@@ -269,7 +283,7 @@ def test_s3_resilience_01_50_concurrent_in_flight(
                     "advisory_id": "ADV-C0",
                     "ecosystem": "wren",
                     "package": "base-lib",
-                    "ranges": [{"introduced": "1.0.0", "fixed": "2.0.0"}],
+                    "ranges": [{"introduced": "1.0.0", "fixed": "1.5.0"}],
                     "severity": 70,
                     "likelihood": 100,
                     "day": 0,
@@ -280,7 +294,7 @@ def test_s3_resilience_01_50_concurrent_in_flight(
         assert_status(
             _post(
                 callers["scanner"],
-                "/deployments/d1/scans",
+                "/deployments/d3/scans",
                 {
                     "day": 0,
                     "packages": [
@@ -299,7 +313,7 @@ def test_s3_resilience_01_50_concurrent_in_flight(
 
         def worker(idx: int) -> None:
             try:
-                if idx < 12:
+                if idx < 10:
                     c = HttpClient(base_url, timeout=1.0, token=fleet_body["feed_token"])
                     label = f"rel-req-{idx}"
                     barrier.wait()
@@ -319,8 +333,8 @@ def test_s3_resilience_01_50_concurrent_in_flight(
                     c.close()
                     with lock:
                         results.append((label, resp.status_code, resp.json(), resp.elapsed))
-                elif idx < 20:
-                    # 8 simultaneous identical requires-release retries
+                elif idx < 16:
+                    # 6 simultaneous identical requires-release retries
                     c = HttpClient(base_url, timeout=1.0, token=fleet_body["feed_token"])
                     label = f"rel-shared-{idx}"
                     barrier.wait()
@@ -340,8 +354,8 @@ def test_s3_resilience_01_50_concurrent_in_flight(
                     c.close()
                     with lock:
                         results.append((label, resp.status_code, resp.json(), resp.elapsed))
-                elif idx < 30:
-                    dep_num = idx - 20 + 1  # d1..d10
+                elif idx < 26:
+                    dep_num = idx - 16 + 1  # d1..d10
                     c = HttpClient(base_url, timeout=1.0, token=fleet_body["scanner_token"])
                     label = f"scan-d{dep_num}"
                     barrier.wait()
@@ -359,13 +373,26 @@ def test_s3_resilience_01_50_concurrent_in_flight(
                     c.close()
                     with lock:
                         results.append((label, resp.status_code, resp.json(), resp.elapsed))
+                elif idx < 32:
+                    # 6 concurrent POST /plans calls (shared key) exercising requires constraints under contention
+                    c = HttpClient(base_url, timeout=1.0, token=fleet_body["ops_token"])
+                    label = f"plan-d1-{idx}"
+                    barrier.wait()
+                    resp = c.post(
+                        "/plans",
+                        json={"day": 1, "slots": 4},
+                        idempotency_key="k-s3-plan-d1",
+                    )
+                    c.close()
+                    with lock:
+                        results.append((label, resp.status_code, resp.json(), resp.elapsed))
                 else:
                     c = HttpClient(base_url, timeout=1.0, token=fleet_body["ops_token"])
-                    sub = (idx - 30) % 4
+                    sub = (idx - 32) % 4
                     req_specs = [
                         ("/exposures", {"as_of": 0}),
                         ("/summary", {"as_of": 0}),
-                        ("/deployments/d1", {"as_of": 0}),
+                        ("/deployments/d3", {"as_of": 0}),
                         ("/exposures", None),
                     ]
                     p, prm = req_specs[sub]
@@ -386,23 +413,51 @@ def test_s3_resilience_01_50_concurrent_in_flight(
         assert not errors, f"Concurrent errors: {errors[:5]}"
         assert len(results) == 50
 
-        shared_bodies = []
+        shared_rel_bodies = []
+        plan_bodies = []
         for label, status, body, elapsed in results:
             _record_latency(latency_tracker, elapsed, f"s3_concurrent:{label}")
             assert elapsed < 1.0, f"{label} took {elapsed:.3f}s >= 1.0s"
             if label.startswith("rel-"):
                 assert status == 201, (label, status, body)
                 if label.startswith("rel-shared-"):
-                    shared_bodies.append(body)
+                    shared_rel_bodies.append(body)
+            elif label.startswith("plan-"):
+                assert status == 201, (label, status, body)
+                plan_bodies.append(body)
             else:
                 assert status == 200, (label, status, body)
 
-        assert len(shared_bodies) == 8 and all(b == shared_bodies[0] for b in shared_bodies)
-        # Historical as_of=0 still has exactly 1 exposure (d1) with via=["base-app"], while live has 10!
+        assert len(shared_rel_bodies) == 6 and all(b == shared_rel_bodies[0] for b in shared_rel_bodies)
+        assert len(plan_bodies) == 6 and all(b == plan_bodies[0] for b in plan_bodies), plan_bodies
+        plan = plan_bodies[0].get("plan")
+        assert isinstance(plan, dict) and plan.get("day") == 1 and plan.get("slots") == 4, plan
+        upgrades = plan.get("upgrades")
+        assert isinstance(upgrades, list) and upgrades, plan
+        # d3 is windowed on day 1 and runs base-app 1.0.0 (requires base-lib < 2.0.0) -> MUST upgrade to 1.5.0, NEVER 2.0.0!
+        assert {
+            "deployment_id": "d3",
+            "ecosystem": "wren",
+            "package": "base-lib",
+            "version": "1.5.0",
+        } in upgrades, upgrades
+        for u in upgrades:
+            assert u["deployment_id"] in {"d3", "d6", "d9"}, u
+            assert u["ecosystem"] == "wren" and u["package"] == "base-lib" and u["version"] == "1.5.0", u
+
+        # Day 1 already has a committed plan -> fresh key must return 409 already_planned
+        assert_error(
+            _post(callers["ops"], "/plans", {"day": 1, "slots": 4}),
+            409,
+            "already_planned",
+        )
+
+        # Historical as_of=0 still has exactly 1 exposure (d3) with via=["base-app"], while live has 10!
         exps_0 = assert_status(callers["ops"].get("/exposures", params={"as_of": 0}), 200).json()["exposures"]
-        assert len(exps_0) == 1 and exps_0[0]["via"] == ["base-app"], exps_0
+        assert len(exps_0) == 1 and exps_0[0]["deployment_id"] == "d3" and exps_0[0]["via"] == ["base-app"], exps_0
         exps_now = assert_status(callers["ops"].get("/exposures"), 200).json()["exposures"]
         assert len(exps_now) == 10 and all(e["via"] == ["base-app"] for e in exps_now)
+        record_client_latency(latency_tracker, all_clients)
     finally:
         for c in all_clients:
             c.close()
