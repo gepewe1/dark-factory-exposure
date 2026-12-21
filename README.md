@@ -7,15 +7,18 @@ The human designed the band beforehand, posted the job, and exported the room af
 ## Layout
 
 ```
-mandates/        The four seat mandates (generic by design — see below)
+mandates/        The four seat mandates (generic by design — see below),
+                 one file per seat, named after the seat as the room shows it
 FACTORY.md       The factory described: crew, routing, handoff protocol,
-                 evidence and acceptance rules, escalation, lights-out setup
-room-export/     The exported BAND room transcript of the submitted run
-REHEARSAL.md     The practice task we rehearsed with, and how we judged it
-MANDATE-TEST.md  The organisers' mandate test, applied to each mandate
+                 evidence and acceptance rules, escalation, lights-out setup,
+                 measured costs, failures, and how to stand it up again
+room.json        The exported BAND room transcript of the submitted run
+                 (full-session download, 21,054 messages, unmodified)
+usage.json       Model, quota, and host record for the submitted run
+stage-1/ … stage-4/
+                 The produced Exposure service, one complete, buildable
+                 folder per stage, each with its Dockerfile and RUN.md
 ```
-
-The produced service and its code: TODO — link/location after the run.
 
 ## How the factory was designed
 
@@ -34,15 +37,21 @@ Three rules do most of the work:
 
 The mandates are **generic on purpose** — they contain no detail about any specific task, and are written to pass the organisers' test: another team building something completely different could use them as they are. All task detail lives in the job posted into the room, never in a mandate.
 
-The design of the run, the rehearsal, and the mandate-test results are documented in `FACTORY.md`, `REHEARSAL.md`, and `MANDATE-TEST.md`.
+The design of the run, its measured costs, and its failures are documented in `FACTORY.md`.
 
 ## The run
 
-- **Task**: TODO — revealed about two days before kick-off; summarised in `FACTORY.md` after the run.
-- **Video**: TODO — link to the ≤5-minute walkthrough, which includes the recording of the BAND room that produced the solution.
-- **Results**: TODO — stages passed and final state, after the run.
+- **Task**: Exposure — a backend that tracks what software a fleet runs, which advisories expose it, and which upgrades to do each day, built in four cumulative stages.
+- **Submitted run**: iteration 7, dispatched 17 December 2026, 17:36 WIB (UTC+7) with a single human job post. No steering after dispatch. Earlier iterations (1–6) died on quota walls and on handoffs that were never redelivered after a restart; the response to every stall was a fresh room and a fresh repo — never steering. The full, honest history is in `FACTORY.md`.
+- **Results**: Stage 1, 2, and 3 committed by the factory (Stage 3: `32fdec3`); the Stage 4 test suite was committed (`03ce5dc`) and accepted by the Reviewer on 18 December, 03:25 WIB; the Stage 4 code was implemented in-repo before weekly quota ran to 4%. Verified 21 December from a fresh clone: `harness check` passes with 0 problems, and the organisers' harness in isolated mode (clean containers, no outbound network) claims all four stages at 100% share.
+- **Video**: https://youtu.be/G24ntTcMYmg — a 3:55 walkthrough, including the recording of the BAND room that produced the solution.
+
+## Verify it yourself
+
+Clone this repository, then run the organisers' harness against the clone: `harness check` (0 problems on our 21 December run) and `harness run --mode isolated`. Each stage folder also stands alone: follow its `RUN.md` to build and start that stage's service from a clean container with no outbound network.
 
 ## Rules this repo respects
 
 - No API keys or credentials are committed anywhere; seats authenticate via environment variables and local config outside this repo.
-- The room transcript in `room-export/` is the complete record of the submitted run — including the stalls and blocks, not just the highlights.
+- `room.json` is the complete record of the submitted run — including the stalls and blocks, not just the highlights.
+- The code under `stage-1/` … `stage-4/` is the band's work, left as the seats produced it; the human wrote only this README, `FACTORY.md`, the mandates, and the job post.
